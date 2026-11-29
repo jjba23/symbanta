@@ -3,7 +3,7 @@
 #+email: jjbigorra@gmail.com
 #+language: en
 
-[[https://jointhefreeworld.org/ggg/dist/license-mit.svg]] [[https://img.shields.io/badge/CI-Byggsteg%20%7C%20GitHub-2ea44f.svg]]
+[[./badges/license-mit.svg]] [[./badges/byggsteg-github.svg]]
 
 #+attr_html: :width 160 :alt Symbanta logo
 [[file:logo.svg]]
