@@ -27,7 +27,7 @@ services:
   # application:
   #   build:
   #     context: .
-  #     dockerfile: Dockerfile
+  #     dockerfile: Containerfile
   #   environment:
   #     - SPRING_PROFILES_ACTIVE=docker
   #     - SPRING_DATASOURCE_URL=jdbc:postgresql://database:5432/app_db

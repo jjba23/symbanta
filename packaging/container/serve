@@ -1,0 +1,41 @@
+#!/bin/sh
+# symbanta - the container's entrypoint.
+#
+# SPDX-License-Identifier: MIT
+# Copyright © Josep Bigorra <jjbigorra@gmail.com>
+#
+# One command: the server.  There is nothing to migrate by hand - Flyway runs
+# the migrations in `src/main/resources/db/migration' when the context starts -
+# and nothing to initialise: no user is seeded by default
+# (`application.user-seeder.users' is empty), so the first administrator is
+# added to that list or through the API, not baked into an image.
+#
+# What a deployment configures is the environment Spring Boot already reads:
+#
+#   SERVER_PORT                    the port the server binds (default 8080)
+#   SPRING_DATASOURCE_URL          jdbc:postgresql://localhost:5432/app_db
+#   SPRING_DATASOURCE_USERNAME     postgres
+#   SPRING_DATASOURCE_PASSWORD     postgres_password
+#   SPRING_PROFILES_ACTIVE         `docker' reads application-docker.yaml, whose
+#                                  datasource points at the host `database'
+#   JAVA_OPTS                      anything the JVM wants (`-Xmx512m' ...)
+#
+# Arguments are handed to the jar, so `serve --server.port=9000' works the way
+# Spring Boot's own command line does.
+
+set -eu
+
+command="${1:-serve}"
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+case "$command" in
+  serve)
+    exec java ${JAVA_OPTS:-} -jar /app/application.jar "$@"
+    ;;
+  *)
+    echo "usage: serve [spring boot arguments]" >&2
+    exit 1
+    ;;
+esac

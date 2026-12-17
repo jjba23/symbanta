@@ -472,6 +472,37 @@ In summary, we foster an inclusive, respectful, and cooperative environment for 
 
 -------
 
+* Running it in a container
+
+The API ships as an image: a JRE, the Spring Boot jar and `packaging/container/serve`,
+built from `Containerfile` (Maven builds in the first stage) and published to
+GitHub Packages by `.github/workflows/container.yml` on a `v*` tag as
+`ghcr.io/jjba23/symbanta:<version>` and `:latest`.
+
+#+begin_src shell
+podman build -t localhost/symbanta:latest .
+podman run --rm --network=host \
+  -e SPRING_DATASOURCE_URL=jdbc:postgresql://127.0.0.1:5432/app_db \
+  localhost/symbanta:latest
+# =http://127.0.0.1:8080/actuator/health= answers when the context is up.
+#+end_src
+
+There is no volume to mount: every byte of state is in PostgreSQL - Flyway runs
+the migrations in `src/main/resources/db/migration` when the context starts -
+and the log is the console, which is the container's log.
+
+What a deployment configures is the environment Spring Boot already reads:
+`SERVER_PORT` (default 8080), `SPRING_DATASOURCE_URL`,
+`SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD` (the image's
+defaults are `jdbc:postgresql://localhost:5432/app_db` as `postgres` with
+`postgres_password`), and `JAVA_OPTS`.  With `--network=host`, `localhost` is
+the host's and the default points at the host's PostgreSQL.
+
+`application.user-seeder.users` is empty, so no administrator exists until one
+is named there or created through the API; the image does not seed one.
+
+-------
+
 * Setting up the database
 
 On new deployments, set the password for the postgres user and create the application database.

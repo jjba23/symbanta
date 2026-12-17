@@ -1,0 +1,79 @@
+# symbanta - privacy-friendly, free and open-source software analytics platform
+#
+# SPDX-License-Identifier: MIT
+# Copyright © Josep Bigorra <jjbigorra@gmail.com>
+
+# The container image: built on every push to `trunk', published on every tag.
+#
+# A push to `trunk' builds the image from `Containerfile' and stops there - a
+# broken Dockerfile is a red build, not something a deployment pulls.  A `v*'
+# tag builds the same image and publishes it to GitHub Packages as
+# `ghcr.io/<owner>/symbanta:<version>' and `:latest', which is the reference a
+# server pulls: heks-vps's `pull-app-images' job fetches `ghcr.io/jjba23/symbanta:latest'
+# every hour, and a tag is what makes that pull pick something new up.
+
+name: Container
+
+on:
+  push:
+    branches: [trunk]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 🧱 Build image
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          set -eu
+          docker build --file Containerfile --provenance=false --sbom=false \
+            --build-arg VERSION=dev -t localhost/symbanta:trunk .
+
+      - name: Size
+        run: docker image inspect --format '{{.Size}} bytes' localhost/symbanta:trunk
+
+  publish:
+    name: 📦 Publish image
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag is a version
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "tag $GITHUB_REF_NAME does not name a version" >&2
+            exit 1
+          fi
+
+      - name: Log in to GitHub Packages
+        run: |
+          set -eu
+          echo "${{ github.token }}" | \
+            docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and publish
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          # The attestations BuildKit adds by default turn the image into an
+          # OCI index, and GitHub Packages answers that push with `denied`.
+          docker build --file Containerfile --provenance=false --sbom=false \
+            --build-arg "VERSION=$version" \
+            -t "$IMAGE:$version" -t "$IMAGE:latest" .
+          docker push "$IMAGE:$version"
+          docker push "$IMAGE:latest"

@@ -4,9 +4,9 @@
 ;; Copyright © Josep Bigorra <jjbigorra@gmail.com>
 
 (define-module (maak)
-  #:export (agents bench bench-http default fetch-skill fmt kill-server lint 
-            mvn production-server run-server server slurp test version 
-            version-check sync-version release)
+  #:export (agents bench bench-http container-build container-push default
+            fetch-skill fmt kill-server lint mvn production-server run-server
+            server slurp test version version-check sync-version release)
   #:use-module (maak maak)
   ;; A release finds a version by a pattern rather than by a
   ;; line number.
@@ -83,6 +83,49 @@
   "Start the symbanta server with the production configuration."
   (kill-server)
   (run-server))
+
+;; ====== The container image ======
+
+;; The image a deployment runs: a JRE and the Spring Boot jar, built from
+;; `Containerfile' and published to GitHub Packages by
+;; `.github/workflows/container.yml' on a `v*' tag.  A server pulls
+;; `ghcr.io/jjba23/symbanta:latest' (heks-vps's `pull-app-images' job) and runs
+;; it with the host's network namespace, so `localhost:5432' is the host's
+;; PostgreSQL; the datasource comes from the environment Spring Boot names.
+
+(define container-image-name
+  "localhost/symbanta")
+
+(define container-registry
+  "ghcr.io/jjba23/symbanta")
+
+(define (container-build)
+  "Build symbanta's container image from the Containerfile in this checkout."
+  (let ((version (string-trim-both (capture "git describe --tags --abbrev=0"))))
+    (log-info "Building ~a:latest (VERSION=~a) from Containerfile."
+              container-image-name version)
+    (run (list "podman" "build"
+               "--build-arg" (~ "VERSION=~a" version)
+               "-f" "Containerfile"
+               "-t" (~ "~a:latest" container-image-name)
+               ".")
+         #:verbose? #t)))
+
+(define (container-push)
+  "Push the image to GitHub Packages as `<registry>:<version>' and `:latest'."
+  (let* ((version (string-trim-both (capture "git describe --tags --abbrev=0")))
+         (version (if (string-prefix? "v" version)
+                      (substring version 1)
+                      version))
+         (release (~ "~a:~a" container-registry version))
+         (latest (~ "~a:latest" container-registry)))
+    (run (list "podman" "tag" (~ "~a:latest" container-image-name) release)
+         #:verbose? #t)
+    (run (list "podman" "tag" (~ "~a:latest" container-image-name) latest)
+         #:verbose? #t)
+    (run (list "podman" "push" release) #:verbose? #t)
+    (run (list "podman" "push" latest) #:verbose? #t)
+    (log-info "Pushed ~a and ~a." release latest)))
 
 ;; ====== Agent skills ======
 

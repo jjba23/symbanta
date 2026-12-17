@@ -1,0 +1,36 @@
+# The build context of Containerfile: the pom, the sources and the entrypoint,
+# nothing the image does not read.
+#
+# SPDX-License-Identifier: MIT
+# Copyright © Josep Bigorra <jjbigorra@gmail.com>
+
+.git
+.gitignore
+.dockerignore
+.github
+.envrc
+
+# Maven output: the build inside the image produces its own, and a target/
+# from the checkout would be copied in and then cleaned away again.
+target
+
+# Local state and tooling that is nobody's deployment.
+examples
+bench
+reports
+badges
+http
+*.log
+IDE
+
+# Documents.
+README.org
+README.html
+AGENTS.md
+AI_POLICY.md
+VISION.md
+Justfile
+
+# The container's own description.
+Containerfile
+docker-compose.yml
