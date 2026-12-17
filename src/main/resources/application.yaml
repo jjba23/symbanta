@@ -86,11 +86,29 @@ application:
       # - username: admin
       #   password: password123
       #   role: ROLE_ADMIN
+  # Every site this deployment serves, so the dashboard has a property to pick
+  # before a site's first event arrives.  `PropertySeeder` creates what is
+  # missing and leaves what is there (`properties.byDomain`), so this list is
+  # what the installation should hold - a name taken out of it is not deleted
+  # from the database.
+  #
+  # Not listed on purpose: the monitoring vhosts (`prometheus`,
+  # `prometheus-exporter`, `grafana`) are admin consoles nobody measures, and
+  # `api.symbanta.jointhefreeworld.org` is this service's own ingestion
+  # endpoint.  `sift.jointhefreeworld.org` is reserved for a site that has no
+  # vhost yet; it joins this list the day it serves pages.
   property-seeder:
     properties:
-      - domain: wikimusic.jointhefreeworld.org
       - domain: jointhefreeworld.org
+      - domain: carvoeirowaterfun.com
       # - domain: localhost
       - domain: byggsteg.jointhefreeworld.org
       - domain: lucidplan.jointhefreeworld.org
-      - domain: carvoeirowaterfun.com
+      - domain: wikimusic.jointhefreeworld.org
+      - domain: hygguile.jointhefreeworld.org
+      - domain: torikomi.jointhefreeworld.org
+      - domain: pingwing.jointhefreeworld.org
+      - domain: ggg.jointhefreeworld.org
+      - domain: symbanta.jointhefreeworld.org
+      - domain: wip-site.jointhefreeworld.org
+      - domain: visus-aeternus.jointhefreeworld.org
