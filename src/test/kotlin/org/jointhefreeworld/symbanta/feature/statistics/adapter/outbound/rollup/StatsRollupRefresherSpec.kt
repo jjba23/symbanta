@@ -16,7 +16,6 @@ import org.jointhefreeworld.symbanta.support.TestDatabase
 import org.jointhefreeworld.symbanta.support.TestPersistence
 import org.springframework.jdbc.core.RowMapper
 import java.time.Instant
-import java.time.OffsetDateTime
 
 /**
  * The bucket contents themselves: what one rollup row means, and how the watermark moves.
@@ -181,7 +180,7 @@ private fun hourRows(sessionId: String): List<Triple<String, Long, Long>> =
         mapOf("sessionId" to sessionId),
         RowMapper { rs, _ ->
             Triple(
-                rs.getObject(1, OffsetDateTime::class.java).toInstant().toString(),
+                TestDatabase.instantAt(rs, 1).toString(),
                 rs.getLong(2),
                 rs.getLong(3),
             )

@@ -9,6 +9,8 @@ package org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.rollup
 import io.github.oshai.kotlinlogging.KotlinLogging
 import org.jointhefreeworld.symbanta.feature.events.domain.EventNames
 import org.jointhefreeworld.symbanta.feature.properties.port.outbound.PropertyRepositoryPort
+import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.sql.AnalyticsSql
+import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.sql.AnalyticsSql.Companion.addBuckets
 import org.jointhefreeworld.symbanta.feature.statistics.domain.CountryStat
 import org.jointhefreeworld.symbanta.feature.statistics.domain.EventStat
 import org.jointhefreeworld.symbanta.feature.statistics.domain.RouteStat
@@ -29,8 +31,6 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate
 import org.springframework.transaction.annotation.Transactional
 import java.math.BigDecimal
 import java.time.Instant
-import java.time.OffsetDateTime
-import java.time.ZoneOffset
 import java.util.UUID
 
 /**
@@ -41,7 +41,7 @@ import java.util.UUID
  * starts, and whatever the refresher has not caught up with yet. Only those slices touch the event
  * log, so a dashboard read is proportional to sessions per bucket rather than events per window.
  *
- * The aggregation itself is the same in both cases because [RollupSql] defines one "events to rows"
+ * The aggregation itself is the same in both cases because [AnalyticsSql] defines one "events to rows"
  * mapping; see [RollupWindow] for the split.
  */
 open class RollupAnalyticsQueryAdapter(
@@ -49,6 +49,7 @@ open class RollupAnalyticsQueryAdapter(
     private val properties: PropertyRepositoryPort,
     /** Source of the coverage watermark: it owns the rollup state, so reads ask it how far to trust. */
     private val rollups: StatsRollupRefresher,
+    private val sql: AnalyticsSql,
 ) : AnalyticsQueryPort {
     private val logger = KotlinLogging.logger {}
 
@@ -63,7 +64,7 @@ open class RollupAnalyticsQueryAdapter(
         logger.debug { "Reading rolled-up analytics summary for $domain over $range" }
 
         return jdbc.query(
-            RollupSql.summary(window),
+            sql.rollupSummary(),
             parameters(property.id.value, window),
             ResultSetExtractor { rs ->
                 if (!rs.next()) {
@@ -94,18 +95,19 @@ open class RollupAnalyticsQueryAdapter(
         val counts = mutableMapOf<Instant, TimeSeriesPoint>()
         if (property != null) {
             val window = window(bounded, wholeDays = granularity == TimeGranularity.DAY)
+            val buckets = TimeBuckets.ranges(bounded, ReportingPeriodResolver.ZONE_ID, granularity)
             logger.debug { "Reading rolled-up analytics time series for $domain over $range at $granularity" }
 
-            jdbc.query(
-                RollupSql.timeSeries(window),
-                parameters(property.id.value, window)
-                    .addValue("granularity", granularity.unit)
-                    .addValue("zone", ReportingPeriodResolver.TIMEZONE),
-                RowCallbackHandler { rs ->
-                    val bucket = instant(rs, 1)
-                    counts[bucket] = TimeSeriesPoint(timestamp = bucket, pageViews = rs.getLong(2), visitors = rs.getLong(3))
-                },
-            )
+            if (buckets.isNotEmpty()) {
+                jdbc.query(
+                    sql.rollupTimeSeries(buckets),
+                    parameters(property.id.value, window).addBuckets(buckets, sql),
+                    RowCallbackHandler { rs ->
+                        val bucket = sql.readInstant(rs, 1)
+                        counts[bucket] = TimeSeriesPoint(timestamp = bucket, pageViews = rs.getLong(2), visitors = rs.getLong(3))
+                    },
+                )
+            }
         }
 
         return TimeBuckets
@@ -122,7 +124,7 @@ open class RollupAnalyticsQueryAdapter(
 
         // Screen rows always carry both dimensions (the rollup skips events without them), so the
         // only nullable case here is a row that should not exist.
-        return breakdown(range, property.id.value, RollupSql.Dimension.SCREEN).mapNotNull { row ->
+        return breakdown(range, property.id.value, AnalyticsSql.Dimension.SCREEN).mapNotNull { row ->
             val size = row.value ?: return@mapNotNull null
             ScreenSizeStat(
                 width = size.substringBefore('x').toInt(),
@@ -140,7 +142,7 @@ open class RollupAnalyticsQueryAdapter(
     ): List<UserAgentStat> {
         val property = properties.byDomain(domain) ?: return emptyList()
 
-        return breakdown(range, property.id.value, RollupSql.Dimension.USER_AGENT).map { row ->
+        return breakdown(range, property.id.value, AnalyticsSql.Dimension.USER_AGENT).map { row ->
             UserAgentStat(userAgent = row.value ?: "???", pageViews = row.pageViews, visitors = row.visitors)
         }
     }
@@ -152,7 +154,7 @@ open class RollupAnalyticsQueryAdapter(
     ): List<RouteStat> {
         val property = properties.byDomain(domain) ?: return emptyList()
 
-        return breakdown(range, property.id.value, RollupSql.Dimension.ROUTE).map { row ->
+        return breakdown(range, property.id.value, AnalyticsSql.Dimension.ROUTE).map { row ->
             RouteStat(route = row.value ?: "???", pageViews = row.pageViews, visitors = row.visitors)
         }
     }
@@ -166,8 +168,8 @@ open class RollupAnalyticsQueryAdapter(
         val window = window(range, wholeDays = true)
 
         return jdbc.query(
-            RollupSql.eventBreakdown(window),
-            parameters(property.id.value, window).addValue("dimension", RollupSql.Dimension.EVENT),
+            sql.rollupEventBreakdown(),
+            parameters(property.id.value, window).addValue("dimension", AnalyticsSql.Dimension.EVENT),
             RowMapper { rs, _ ->
                 EventStat(
                     eventName = rs.getString("eventName"),
@@ -185,7 +187,7 @@ open class RollupAnalyticsQueryAdapter(
     ): List<CountryStat> {
         val property = properties.byDomain(domain) ?: return emptyList()
 
-        return breakdown(range, property.id.value, RollupSql.Dimension.COUNTRY).map { row ->
+        return breakdown(range, property.id.value, AnalyticsSql.Dimension.COUNTRY).map { row ->
             CountryStat(country = row.value ?: "ZZ", pageViews = row.pageViews, visitors = row.visitors)
         }
     }
@@ -198,7 +200,7 @@ open class RollupAnalyticsQueryAdapter(
         val window = window(range, wholeDays = true)
 
         return jdbc.query(
-            RollupSql.breakdown(window),
+            sql.rollupBreakdown(),
             parameters(propertyId, window).addValue("dimension", dimension),
             RowMapper { rs, _ ->
                 BreakdownRow(
@@ -227,21 +229,16 @@ open class RollupAnalyticsQueryAdapter(
     ): MapSqlParameterSource =
         MapSqlParameterSource()
             .addValue("propertyId", propertyId)
-            .addValue("dayFrom", window.dayRows.from.atOffset(ZoneOffset.UTC))
-            .addValue("dayTo", window.dayRows.to.atOffset(ZoneOffset.UTC))
-            .addValue("hourFrom", window.hourRows.from.atOffset(ZoneOffset.UTC))
-            .addValue("hourTo", window.hourRows.to.atOffset(ZoneOffset.UTC))
-            .addValue("rawBeforeFrom", window.rawBefore.from.atOffset(ZoneOffset.UTC))
-            .addValue("rawBeforeTo", window.rawBefore.to.atOffset(ZoneOffset.UTC))
-            .addValue("rawAfterFrom", window.rawAfter.from.atOffset(ZoneOffset.UTC))
-            .addValue("rawAfterTo", window.rawAfter.to.atOffset(ZoneOffset.UTC))
+            .addValue("dayFrom", sql.instant(window.dayRows.from))
+            .addValue("dayTo", sql.instant(window.dayRows.to))
+            .addValue("hourFrom", sql.instant(window.hourRows.from))
+            .addValue("hourTo", sql.instant(window.hourRows.to))
+            .addValue("rawBeforeFrom", sql.instant(window.rawBefore.from))
+            .addValue("rawBeforeTo", sql.instant(window.rawBefore.to))
+            .addValue("rawAfterFrom", sql.instant(window.rawAfter.from))
+            .addValue("rawAfterTo", sql.instant(window.rawAfter.to))
             // Only the raw slices use it, but the SQL is one shared shape, so it is always bound.
             .addValue("pageView", EventNames.PAGE_VIEW)
-
-    private fun instant(
-        rs: java.sql.ResultSet,
-        column: Int,
-    ): Instant = rs.getObject(column, OffsetDateTime::class.java).toInstant()
 
     private data class BreakdownRow(
         val value: String?,

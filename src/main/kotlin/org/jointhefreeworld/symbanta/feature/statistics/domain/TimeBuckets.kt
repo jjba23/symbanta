@@ -93,6 +93,20 @@ object TimeBuckets {
     }
 
     /**
+     * The buckets of a window as ranges: each key from [of] up to the next one, whatever local day
+     * or hour length that is. A query groups facts into these ranges instead of truncating
+     * timestamps, so it needs neither the reporting time zone nor a calendar.
+     */
+    fun ranges(
+        range: DateRange,
+        zone: ZoneId,
+        granularity: TimeGranularity,
+    ): List<BucketRange> =
+        of(range, zone, granularity).map { start ->
+            BucketRange(from = start, to = next(start.atZone(zone), granularity).toInstant())
+        }
+
+    /**
      * Keeps a read proportional to what a chart can render: a window longer than
      * [MAX_TIME_SERIES_POINTS] buckets is served as its most recent buckets, so `ALL_TIME` neither
      * scans nor aggregates the entire history. Shorter windows are returned untouched.
@@ -119,6 +133,18 @@ object TimeBuckets {
         val floor = floorToHour(instant)
         return if (floor == instant) instant else floor.plus(1, ChronoUnit.HOURS)
     }
+
+    /** The local midnight that starts the day after [instant], skipping DST transitions safely. */
+    fun nextLocalMidnight(
+        instant: Instant,
+        zone: ZoneId,
+    ): Instant =
+        instant
+            .atZone(zone)
+            .toLocalDate()
+            .plusDays(1)
+            .atStartOfDay(zone)
+            .toInstant()
 
     /** First local midnight at or after [instant]. */
     fun ceilToLocalMidnight(

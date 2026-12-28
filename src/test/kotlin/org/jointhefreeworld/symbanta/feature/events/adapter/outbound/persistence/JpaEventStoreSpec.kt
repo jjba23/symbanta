@@ -11,6 +11,7 @@ import io.kotest.matchers.shouldBe
 import org.jointhefreeworld.symbanta.feature.events.port.outbound.EventStorePort
 import org.jointhefreeworld.symbanta.feature.events.port.outbound.EventStorePortContract
 import org.jointhefreeworld.symbanta.feature.properties.domain.Property
+import org.jointhefreeworld.symbanta.shared.adapter.outbound.persistence.SqlDialect
 import org.jointhefreeworld.symbanta.support.AnalyticsFixtures
 import org.jointhefreeworld.symbanta.support.AnalyticsFixtures.event
 import org.jointhefreeworld.symbanta.support.EventStoreFixture
@@ -71,9 +72,9 @@ class JpaEventStoreColumnsSpec :
                 TestDatabase.jdbcTemplate.queryForMap(
                     """
                     SELECT country,
-                           headers ->> 'user-agent' AS user_agent,
-                           headers ->> 'accept-language' AS accept_language,
-                           props ->> 'plan' AS plan
+                           ${jsonText("headers", "user-agent")} AS user_agent,
+                           ${jsonText("headers", "accept-language")} AS accept_language,
+                           ${jsonText("props", "plan")} AS plan
                     FROM events WHERE id = :id
                     """.trimIndent(),
                     mapOf("id" to first.id.value),
@@ -85,3 +86,13 @@ class JpaEventStoreColumnsSpec :
             row["plan"] shouldBe "pro"
         }
     })
+
+/** Reads one key out of a json column: PostgreSQL has `->>`, SQLite `json_extract`. */
+private fun jsonText(
+    column: String,
+    key: String,
+): String =
+    when (TestDatabase.dialect) {
+        SqlDialect.POSTGRES -> "$column ->> '$key'"
+        SqlDialect.SQLITE -> "json_extract($column, '$.$key')"
+    }

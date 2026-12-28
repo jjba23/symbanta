@@ -31,6 +31,18 @@ data class TimeSeriesPoint(
 )
 
 /**
+ * One chart bucket: the instant it is keyed by, and the half-open range of facts it covers.
+ *
+ * The bucket key is the local start of an hour or a day, which a store cannot work out from a UTC
+ * instant alone — SQLite has no time zone support at all — so the adapter derives the buckets in
+ * [TimeBuckets] and hands them to the query as ranges to group into.
+ */
+data class BucketRange(
+    val from: Instant,
+    val to: Instant,
+)
+
+/**
  * Upper bound on the number of buckets a time series may return (500 daily buckets, roughly
  * sixteen months).
  *

@@ -37,24 +37,30 @@ import org.jointhefreeworld.symbanta.feature.properties.service.PropertyService
 import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.persistence.JpaAnalyticsQueryAdapter
 import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.rollup.RollupAnalyticsQueryAdapter
 import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.rollup.StatsRollupRefresher
+import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.sql.AnalyticsSql
+import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.sql.EventAnalyticsQueries
 import org.jointhefreeworld.symbanta.feature.statistics.port.outbound.AnalyticsQueryPort
 import org.jointhefreeworld.symbanta.feature.statistics.service.CachingStatisticsQueryService
 import org.jointhefreeworld.symbanta.feature.statistics.service.StatisticsQueryService
+import org.jointhefreeworld.symbanta.shared.adapter.outbound.persistence.SqlDialect
 import org.jointhefreeworld.symbanta.shared.adapter.outbound.time.SystemClockAdapter
 import org.jointhefreeworld.symbanta.shared.port.outbound.ClockPort
+import org.springframework.boot.hibernate.autoconfigure.HibernatePropertiesCustomizer
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate
 import org.springframework.security.core.userdetails.UserDetailsService
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.transaction.PlatformTransactionManager
+import javax.sql.DataSource
 
 /**
  * The composition root.
  *
  * Adapters and use cases carry no framework annotations: this class decides which
- * implementation satisfies which port. Swapping PostgreSQL for another store, or the in-process
- * queue for a broker, is a change here and nowhere else.
+ * implementation satisfies which port. Choosing SQLite or PostgreSQL is a datasource URL, and the
+ * statements that differ follow from it here; swapping the in-process queue for a broker is a
+ * change in this file and nowhere else.
  */
 @Configuration
 class WiringConfig {
@@ -73,6 +79,30 @@ class WiringConfig {
     fun eventStorePort(repository: EventJpaRepository): EventStorePort = JpaEventStore(repository)
 
     /**
+     * The SQL that differs between the two stores, chosen from the connection the datasource hands
+     * out, so a deployment only ever writes `spring.datasource.url` and its credentials.
+     */
+    @Bean
+    fun sqlDialect(dataSource: DataSource): SqlDialect = SqlDialect.of(dataSource)
+
+    /**
+     * Hibernate's dialect follows the same connection as the SQL, so `spring.datasource.url` is the
+     * one thing a deployment chooses and no profile has to repeat the choice.
+     */
+    @Bean
+    fun hibernateDialectCustomizer(dialect: SqlDialect): HibernatePropertiesCustomizer =
+        HibernatePropertiesCustomizer { properties -> properties["hibernate.dialect"] = dialect.hibernateDialect }
+
+    @Bean
+    fun analyticsSql(dialect: SqlDialect): AnalyticsSql = AnalyticsSql.of(dialect)
+
+    @Bean
+    fun eventAnalyticsQueries(
+        jdbc: NamedParameterJdbcTemplate,
+        sql: AnalyticsSql,
+    ): EventAnalyticsQueries = EventAnalyticsQueries(jdbc, sql)
+
+    /**
      * Dashboard reads are answered from the pre-aggregated tables; disabling
      * `application.stats.rollup` switches back to aggregating the event log per request.
      */
@@ -80,14 +110,16 @@ class WiringConfig {
     fun analyticsQueryPort(
         properties: PropertyRepositoryPort,
         repository: EventJpaRepository,
+        queries: EventAnalyticsQueries,
         jdbc: NamedParameterJdbcTemplate,
         refresher: StatsRollupRefresher,
         config: StatisticsRollupConfig,
+        sql: AnalyticsSql,
     ): AnalyticsQueryPort =
         if (config.enabled) {
-            RollupAnalyticsQueryAdapter(jdbc, properties, refresher)
+            RollupAnalyticsQueryAdapter(jdbc, properties, refresher, sql)
         } else {
-            JpaAnalyticsQueryAdapter(properties, repository)
+            JpaAnalyticsQueryAdapter(properties, repository, queries)
         }
 
     @Bean
@@ -95,7 +127,8 @@ class WiringConfig {
         jdbc: NamedParameterJdbcTemplate,
         clock: ClockPort,
         transactions: PlatformTransactionManager,
-    ): StatsRollupRefresher = StatsRollupRefresher(jdbc, clock, transactions)
+        sql: AnalyticsSql,
+    ): StatsRollupRefresher = StatsRollupRefresher(jdbc, clock, transactions, sql)
 
     @Bean
     fun consoleLogQueryPort(repository: EventJpaRepository): ConsoleLogQueryPort = JpaConsoleLogAdapter(repository)

@@ -114,10 +114,23 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-security</artifactId>
         </dependency>
+        <!-- The store the service runs on by default. Both drivers ship: the same jar serves a
+             SQLite file and a PostgreSQL server, chosen by `spring.datasource.url`. -->
+        <dependency>
+            <groupId>org.xerial</groupId>
+            <artifactId>sqlite-jdbc</artifactId>
+            <scope>runtime</scope>
+        </dependency>
         <dependency>
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
             <scope>runtime</scope>
+        </dependency>
+        <!-- Hibernate's SQLite dialect; the subclass in `SymbantaSqliteDialect` registers the UUID
+             and instant mappings this application needs. -->
+        <dependency>
+            <groupId>org.hibernate.orm</groupId>
+            <artifactId>hibernate-community-dialects</artifactId>
         </dependency>
         <dependency>
             <groupId>org.flywaydb</groupId>

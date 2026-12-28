@@ -4,36 +4,114 @@
 * Copyright © Josep Bigorra <jjbigorra@gmail.com>
 */
 
-package org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.rollup
+package org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.sql
+
+import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.sql.AnalyticsSql.Companion.bucketValues
+import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.sql.AnalyticsSql.Dimension
+import org.jointhefreeworld.symbanta.feature.statistics.domain.BucketRange
+import java.sql.ResultSet
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 
 /**
- * Every statement of the rollup pipeline.
- *
- * The two `...FromEvents` fragments are the single definition of what a rollup row means: the
- * refresher inserts their output, and a read uses the very same fragments for the slices of a
- * window the rollups do not cover yet. The dashboard therefore cannot drift from the rollups,
- * and a fresh deployment (no rollups yet) answers from the identical aggregation.
- *
- * All timestamps are UTC-aligned hours, or local midnight for day rows; per-bucket active time
- * only counts gaps between events *inside* the bucket, and longer windows stitch buckets together
- * with `LAG` at read time.
+ * The PostgreSQL statements: `timestamptz` columns, `date_trunc`, `FILTER`, `LATERAL` and
+ * `jsonb`, which is what the `db/migration/postgresql` schema is built for.
  */
-object RollupSql {
-    /** Rollup dimensions, matching the breakdown endpoints. */
-    object Dimension {
-        const val ROUTE = "route"
-        const val COUNTRY = "country"
-        const val SCREEN = "screen"
-        const val USER_AGENT = "user_agent"
-        const val EVENT = "event"
-    }
+object PostgresAnalyticsSql : AnalyticsSql {
+    override fun instant(instant: Instant): Any = instant.atOffset(ZoneOffset.UTC)
+
+    override fun readInstant(
+        rs: ResultSet,
+        column: Int,
+    ): Instant = rs.getObject(column, OffsetDateTime::class.java).toInstant()
+
+    override fun readInstantOrNull(
+        rs: ResultSet,
+        column: Int,
+    ): Instant? = rs.getObject(column, OffsetDateTime::class.java)?.toInstant()
+
+    // ----- reads straight from the event log -----
+
+    /**
+     * Page views, visitors, bounce rate and average active duration in one pass.
+     *
+     * The sessions CTE pairs each event with the previous one in its session (`LAG`), and
+     * everything else is an aggregate over its rows. Page views and visitors keep the half-open
+     * `[from, to)` bound; the gap that measures active time also admits an event exactly at `to`,
+     * so a session's last interval is not lost.
+     */
+    override fun eventSummary(): String =
+        """
+        WITH session_events AS (
+            SELECT e.session_id,
+                   e.event_name,
+                   e.created_at,
+                   EXTRACT(EPOCH FROM (e.created_at - LAG(e.created_at) OVER (PARTITION BY e.session_id ORDER BY e.created_at))) AS gap_sec
+            FROM events e
+            WHERE e.property_id = :propertyId
+              AND e.created_at >= :from AND e.created_at <= :to
+              AND e.session_id IS NOT NULL
+        ),
+        sessions AS (
+            SELECT session_id,
+                   COUNT(*) FILTER (WHERE event_name = :pageView AND created_at < :to) AS pv_count,
+                   SUM(CASE WHEN gap_sec <= 30 THEN gap_sec * 1000 ELSE 0 END) FILTER (WHERE gap_sec IS NOT NULL) AS active_ms
+            FROM session_events
+            GROUP BY session_id
+            HAVING COUNT(*) FILTER (WHERE created_at < :to) > 0
+        )
+        SELECT
+            COALESCE(SUM(s.pv_count), 0) AS "pageViews",
+            COUNT(s.session_id) AS "visitors",
+            COALESCE(
+                (COUNT(*) FILTER (WHERE s.pv_count = 1 AND COALESCE(s.active_ms, 0) < 10000)::numeric /
+                 NULLIF(COUNT(s.session_id), 0)) * 100,
+                0.00
+            )::numeric AS "bounceRate",
+            COALESCE(AVG(s.active_ms), 0.0)::double precision AS "avgDurationMs"
+        FROM sessions s
+        """
+
+    /**
+     * The buckets come from the caller (see [bucketValues]), so the truncation happens in the
+     * reporting time zone rather than in the database session's: a `timestamptz` truncated directly
+     * uses the server's `TimeZone` and produced bucket keys the adapter never generated.
+     */
+    override fun eventTimeSeries(buckets: List<BucketRange>): String =
+        """
+        WITH buckets(bucket_start, bucket_end) AS (
+            VALUES ${bucketValues(buckets)}
+        )
+        SELECT b.bucket_start AS "bucket",
+               COUNT(*) FILTER (WHERE e.event_name = :pageView) AS "pageViews",
+               COUNT(DISTINCT e.session_id) AS "visitors"
+        FROM buckets b
+        JOIN events e
+          ON e.property_id = :propertyId
+         AND e.created_at >= :from AND e.created_at < :to
+         AND e.created_at >= b.bucket_start AND e.created_at < b.bucket_end
+        GROUP BY b.bucket_start
+        """
+
+    override fun eventRoutes(): String =
+        """
+        SELECT regexp_replace(e.url, '^https?://' || :domain, '') AS "route",
+               SUM(CASE WHEN e.event_name = :pageView THEN 1 ELSE 0 END) AS "pageViews",
+               COUNT(DISTINCT e.session_id) AS "visitors"
+        FROM events e
+        WHERE e.property_id = :propertyId
+          AND e.created_at >= :from AND e.created_at <= :to
+        GROUP BY 1
+        ORDER BY 2 DESC, 1
+        """
 
     // ----- events -> rollup rows -----
 
-    fun sessionRowsFromEvents(
+    override fun sessionRowsFromEvents(
         fromParameter: String,
         toParameter: String,
-        propertyFilter: String = "",
+        propertyFilter: String,
     ): String =
         """
         SELECT property_id, session_id, bucket,
@@ -71,10 +149,10 @@ object RollupSql {
         GROUP BY property_id, session_id, bucket
         """
 
-    fun dimensionRowsFromEvents(
+    override fun dimensionRowsFromEvents(
         fromParameter: String,
         toParameter: String,
-        propertyFilter: String = "",
+        propertyFilter: String,
     ): String =
         """
         SELECT property_id, dimension, bucket, value, value_is_null, session_id,
@@ -108,31 +186,26 @@ object RollupSql {
         GROUP BY property_id, dimension, bucket, value, value_is_null, session_id
         """
 
-    // ----- rollups, hour -> day -----
+    // ----- hour rows -> one local day of day rows -----
 
-    fun sessionDayRows(): String =
+    override fun sessionDayRows(): String =
         """
         WITH hours AS (
-            SELECT property_id, session_id, events, page_views, active_us, first_at, last_at, bucket,
-                   date_trunc('day', bucket AT TIME ZONE :zone) AT TIME ZONE :zone AS day
+            SELECT property_id, session_id, events, page_views, active_us, first_at, last_at, bucket
             FROM stats_session_bucket
             WHERE bucket_width = 'hour'
               AND bucket >= :from
               AND bucket < :to
         ),
         ordered AS (
-            SELECT hours.*,
-                   LAG(last_at) OVER w AS previous_last,
-                   LAG(day) OVER w AS previous_day
+            SELECT hours.*, LAG(last_at) OVER (PARTITION BY property_id, session_id ORDER BY bucket) AS previous_last
             FROM hours
-            WINDOW w AS (PARTITION BY property_id, session_id ORDER BY bucket)
         )
-        SELECT property_id, day, session_id,
+        SELECT property_id, :day AS day, session_id,
                SUM(events) AS events,
                SUM(page_views) AS page_views,
                SUM(active_us) + COALESCE(
                    SUM(CASE WHEN previous_last IS NOT NULL
-                             AND previous_day = day
                              AND first_at - previous_last <= INTERVAL '30 seconds'
                             THEN round(EXTRACT(EPOCH FROM (first_at - previous_last)) * 1000000)::bigint
                             ELSE 0 END),
@@ -141,31 +214,27 @@ object RollupSql {
                MIN(first_at) AS first_at,
                MAX(last_at) AS last_at
         FROM ordered
-        GROUP BY property_id, day, session_id
+        GROUP BY property_id, session_id
         """
 
-    fun dimensionDayRows(): String =
+    override fun dimensionDayRows(): String =
         """
-        SELECT property_id, dimension, day, value, value_is_null, session_id,
+        SELECT property_id, dimension, :day AS day, value, value_is_null, session_id,
                SUM(events) AS events,
                SUM(page_views) AS page_views
-        FROM (
-            SELECT property_id, dimension, value, value_is_null, session_id, events, page_views,
-                   date_trunc('day', bucket AT TIME ZONE :zone) AT TIME ZONE :zone AS day
-            FROM stats_dimension_bucket
-            WHERE bucket_width = 'hour'
-              AND bucket >= :from
-              AND bucket < :to
-        ) hours
-        GROUP BY property_id, dimension, day, value, value_is_null, session_id
+        FROM stats_dimension_bucket
+        WHERE bucket_width = 'hour'
+          AND bucket >= :from
+          AND bucket < :to
+        GROUP BY property_id, dimension, value, value_is_null, session_id
         """
 
     // ----- maintenance -----
 
-    const val DELETE_SESSION_HOURS =
+    override val deleteSessionHours: String =
         "DELETE FROM stats_session_bucket WHERE bucket_width = 'hour' AND bucket >= :from AND bucket < :to"
 
-    fun insertSessionHours(): String =
+    override fun insertSessionHours(): String =
         """
         INSERT INTO stats_session_bucket
             (property_id, bucket_width, bucket, session_id, events, page_views, active_us, first_at, last_at)
@@ -173,10 +242,10 @@ object RollupSql {
         FROM (${sessionRowsFromEvents(":from", ":to")}) rows
         """
 
-    const val DELETE_DIMENSION_HOURS =
+    override val deleteDimensionHours: String =
         "DELETE FROM stats_dimension_bucket WHERE bucket_width = 'hour' AND bucket >= :from AND bucket < :to"
 
-    fun insertDimensionHours(): String =
+    override fun insertDimensionHours(): String =
         """
         INSERT INTO stats_dimension_bucket
             (property_id, dimension, bucket_width, bucket, value, value_is_null, session_id, events, page_views)
@@ -184,10 +253,10 @@ object RollupSql {
         FROM (${dimensionRowsFromEvents(":from", ":to")}) rows
         """
 
-    const val DELETE_SESSION_DAYS =
+    override val deleteSessionDays: String =
         "DELETE FROM stats_session_bucket WHERE bucket_width = 'day' AND bucket >= :from AND bucket < :to"
 
-    fun insertSessionDays(): String =
+    override fun insertSessionDays(): String =
         """
         INSERT INTO stats_session_bucket
             (property_id, bucket_width, bucket, session_id, events, page_views, active_us, first_at, last_at)
@@ -195,10 +264,10 @@ object RollupSql {
         FROM (${sessionDayRows()}) rows
         """
 
-    const val DELETE_DIMENSION_DAYS =
+    override val deleteDimensionDays: String =
         "DELETE FROM stats_dimension_bucket WHERE bucket_width = 'day' AND bucket >= :from AND bucket < :to"
 
-    fun insertDimensionDays(): String =
+    override fun insertDimensionDays(): String =
         """
         INSERT INTO stats_dimension_bucket
             (property_id, dimension, bucket_width, bucket, value, value_is_null, session_id, events, page_views)
@@ -206,19 +275,21 @@ object RollupSql {
         FROM (${dimensionDayRows()}) rows
         """
 
-    const val COVERAGE = "SELECT covered_through FROM stats_rollup_state WHERE name = 'analytics'"
+    override val coverage: String =
+        "SELECT covered_through FROM stats_rollup_state WHERE name = 'analytics'"
 
-    const val COVERAGE_FOR_UPDATE = "SELECT covered_through FROM stats_rollup_state WHERE name = 'analytics' FOR UPDATE"
+    override val coverageForUpdate: String =
+        "SELECT covered_through FROM stats_rollup_state WHERE name = 'analytics' FOR UPDATE"
 
-    const val STORE_COVERAGE =
+    override val storeCoverage: String =
         """
         INSERT INTO stats_rollup_state (name, covered_through) VALUES ('analytics', :coveredThrough)
         ON CONFLICT (name) DO UPDATE SET covered_through = EXCLUDED.covered_through
         """
 
-    const val EARLIEST_EVENT = "SELECT MIN(created_at) FROM events"
+    override val earliestEvent: String = "SELECT MIN(created_at) FROM events"
 
-    // ----- read: window -> rows -----
+    // ----- reads over the rollups -----
 
     private fun sessionRowSources(): String =
         """
@@ -265,7 +336,7 @@ object RollupSql {
     /** The rollup branches filter by dimension too, so the raw slices of a breakdown must as well. */
     private const val RAW_DIMENSION_FILTER = "AND e.property_id = :propertyId AND d.dimension = :dimension"
 
-    fun summary(window: RollupWindow): String =
+    override fun rollupSummary(): String =
         """
         WITH rows AS (
             ${sessionRowSources()}
@@ -301,19 +372,23 @@ object RollupSql {
         FROM sessions
         """
 
-    fun timeSeries(window: RollupWindow): String =
+    override fun rollupTimeSeries(buckets: List<BucketRange>): String =
         """
-        WITH rows AS (
+        WITH buckets(bucket_start, bucket_end) AS (
+            VALUES ${bucketValues(buckets)}
+        ),
+        rows AS (
             ${sessionRowSources()}
         )
-        SELECT date_trunc(:granularity, bucket AT TIME ZONE :zone) AT TIME ZONE :zone AS "bucket",
-               SUM(page_views) AS "pageViews",
-               COUNT(DISTINCT NULLIF(session_id, '')) AS "visitors"
-        FROM rows
-        GROUP BY 1
+        SELECT b.bucket_start AS "bucket",
+               SUM(r.page_views) AS "pageViews",
+               COUNT(DISTINCT NULLIF(r.session_id, '')) AS "visitors"
+        FROM rows r
+        JOIN buckets b ON r.bucket >= b.bucket_start AND r.bucket < b.bucket_end
+        GROUP BY b.bucket_start
         """
 
-    fun breakdown(window: RollupWindow): String =
+    override fun rollupBreakdown(): String =
         """
         WITH rows AS (
             ${dimensionRowSources()}
@@ -326,7 +401,7 @@ object RollupSql {
         ORDER BY 2 DESC, 1
         """
 
-    fun eventBreakdown(window: RollupWindow): String =
+    override fun rollupEventBreakdown(): String =
         """
         WITH rows AS (
             ${dimensionRowSources()}

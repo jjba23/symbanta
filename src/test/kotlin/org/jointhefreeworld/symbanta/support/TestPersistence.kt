@@ -23,7 +23,10 @@ import org.jointhefreeworld.symbanta.feature.properties.port.outbound.PropertyRe
 import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.persistence.JpaAnalyticsQueryAdapter
 import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.rollup.RollupAnalyticsQueryAdapter
 import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.rollup.StatsRollupRefresher
+import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.sql.AnalyticsSql
+import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.sql.EventAnalyticsQueries
 import org.jointhefreeworld.symbanta.feature.statistics.port.outbound.AnalyticsQueryPort
+import org.jointhefreeworld.symbanta.shared.adapter.outbound.persistence.SqlDialect
 import org.jointhefreeworld.symbanta.shared.adapter.outbound.time.SystemClockAdapter
 import org.jointhefreeworld.symbanta.shared.port.outbound.ClockPort
 import org.springframework.context.annotation.AnnotationConfigApplicationContext
@@ -41,9 +44,9 @@ import javax.sql.DataSource
 /**
  * A minimal Spring context for the persistence specs.
  *
- * It wires the same repositories and adapters the application uses, against the Testcontainers
- * datasource, without booting the web application. `@Transactional` on the adapters is therefore
- * exercised through real proxies, including Hibernate's batched flush.
+ * It wires the same repositories and adapters the application uses, against [TestDatabase],
+ * without booting the web application. `@Transactional` on the adapters is therefore exercised
+ * through real proxies, including Hibernate's batched flush.
  */
 object TestPersistence {
     private val context: AnnotationConfigApplicationContext by lazy {
@@ -102,6 +105,7 @@ class TestPersistenceConfig {
                     setProperty("hibernate.jdbc.batch_size", "500")
                     setProperty("hibernate.order_inserts", "true")
                     setProperty("hibernate.jdbc.time_zone", "UTC")
+                    setProperty("hibernate.dialect", TestDatabase.dialect.hibernateDialect)
                 },
             )
         }
@@ -123,10 +127,23 @@ class TestPersistenceConfig {
     fun userAccountRepositoryPort(repository: UserAccountJpaRepository): UserAccountRepositoryPort = JpaUserAccountRepository(repository)
 
     @Bean
+    fun sqlDialect(): SqlDialect = SqlDialect.of(dataSource())
+
+    @Bean
+    fun analyticsSql(sqlDialect: SqlDialect): AnalyticsSql = AnalyticsSql.of(sqlDialect)
+
+    @Bean
+    fun eventAnalyticsQueries(
+        jdbc: NamedParameterJdbcTemplate,
+        sql: AnalyticsSql,
+    ): EventAnalyticsQueries = EventAnalyticsQueries(jdbc, sql)
+
+    @Bean
     fun analyticsQueryPort(
         properties: PropertyRepositoryPort,
         events: EventJpaRepository,
-    ): AnalyticsQueryPort = JpaAnalyticsQueryAdapter(properties, events)
+        queries: EventAnalyticsQueries,
+    ): AnalyticsQueryPort = JpaAnalyticsQueryAdapter(properties, events, queries)
 
     @Bean
     fun namedParameterJdbcTemplate(dataSource: DataSource): NamedParameterJdbcTemplate = NamedParameterJdbcTemplate(dataSource)
@@ -139,14 +156,16 @@ class TestPersistenceConfig {
         jdbc: NamedParameterJdbcTemplate,
         clock: ClockPort,
         transactions: PlatformTransactionManager,
-    ): StatsRollupRefresher = StatsRollupRefresher(jdbc, clock, transactions)
+        sql: AnalyticsSql,
+    ): StatsRollupRefresher = StatsRollupRefresher(jdbc, clock, transactions, sql)
 
     @Bean
     fun rollupAnalyticsQueryAdapter(
         jdbc: NamedParameterJdbcTemplate,
         properties: PropertyRepositoryPort,
         refresher: StatsRollupRefresher,
-    ): RollupAnalyticsQueryAdapter = RollupAnalyticsQueryAdapter(jdbc, properties, refresher)
+        sql: AnalyticsSql,
+    ): RollupAnalyticsQueryAdapter = RollupAnalyticsQueryAdapter(jdbc, properties, refresher, sql)
 
     @Bean
     fun consoleLogQueryPort(events: EventJpaRepository): ConsoleLogQueryPort = JpaConsoleLogAdapter(events)

@@ -21,10 +21,13 @@ import java.time.Instant
  * the PostgreSQL server, so truncating `timestamptz` directly produced bucket keys the adapter
  * never generated — every point came back zero. This pins the query to the reporting time zone
  * regardless of what the server (or a session) is configured with.
+ *
+ * Only PostgreSQL has a session time zone to be independent of: SQLite has no time zone support at
+ * all, so its buckets are computed in Kotlin and cannot drift with a server setting.
  */
 class JpaTimeSeriesTimeZoneSpec :
     FunSpec({
-        test("bucket keys do not depend on the database session time zone") {
+        test("bucket keys do not depend on the database session time zone").config(enabled = TestDatabase.isPostgres) {
             TestDatabase.migrate()
             TestDatabase.truncate()
 

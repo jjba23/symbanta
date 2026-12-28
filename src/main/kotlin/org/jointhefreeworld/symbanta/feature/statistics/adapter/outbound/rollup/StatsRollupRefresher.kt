@@ -8,6 +8,7 @@ package org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.rollup
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import org.jointhefreeworld.symbanta.feature.events.domain.EventNames
+import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.sql.AnalyticsSql
 import org.jointhefreeworld.symbanta.feature.statistics.domain.TimeBuckets
 import org.jointhefreeworld.symbanta.shared.domain.ReportingPeriodResolver
 import org.jointhefreeworld.symbanta.shared.port.outbound.ClockPort
@@ -16,9 +17,7 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.support.TransactionTemplate
 import java.time.Instant
-import java.time.OffsetDateTime
 import java.time.ZoneId
-import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 
 /**
@@ -39,6 +38,7 @@ class StatsRollupRefresher(
     private val jdbc: NamedParameterJdbcTemplate,
     private val clock: ClockPort,
     transactionManager: PlatformTransactionManager,
+    private val sql: AnalyticsSql,
     private val zone: ZoneId = ReportingPeriodResolver.ZONE_ID,
 ) {
     private val logger = KotlinLogging.logger {}
@@ -79,7 +79,7 @@ class StatsRollupRefresher(
 
         rebuildDays(
             TimeBuckets.floorToLocalMidnight(caughtUpFrom, zone),
-            nextLocalMidnight(startedAt),
+            TimeBuckets.nextLocalMidnight(startedAt, zone),
         )
 
         // The watermark is taken after the builds: rows may contain an event that was committed
@@ -87,7 +87,7 @@ class StatsRollupRefresher(
         // that event up from the raw tail. Ending the coverage later can only miss an event (fixed
         // by the next rebuild of its bucket), never count one twice.
         // Truncated to the precision the column stores, so a read sees the same instant this
-        // call returns instead of one that was rounded on the way to PostgreSQL.
+        // call returns instead of one that was rounded on the way into the store.
         val coveredThrough = clock.now().truncatedTo(ChronoUnit.MICROS)
         storeCoverage(coveredThrough)
         logger.debug { "Analytics rollups cover everything before $coveredThrough" }
@@ -97,9 +97,7 @@ class StatsRollupRefresher(
     /** Instant the rollups are complete through, or null when nothing has been rolled up yet. */
     fun coveredThrough(): Instant? =
         try {
-            jdbc
-                .queryForObject(RollupSql.COVERAGE, NO_PARAMETERS, OffsetDateTime::class.java)
-                ?.toInstant()
+            jdbc.queryForObject(sql.coverage, NO_PARAMETERS) { rs, _ -> sql.readInstantOrNull(rs, 1) }
         } catch (_: EmptyResultDataAccessException) {
             null
         }
@@ -112,45 +110,53 @@ class StatsRollupRefresher(
     ) {
         if (!from.isBefore(to)) return
 
-        val parameters = bounds(from, to)
-        jdbc.update(RollupSql.DELETE_SESSION_HOURS, parameters)
-        jdbc.update(RollupSql.insertSessionHours(), parameters + PAGE_VIEW)
-        jdbc.update(RollupSql.DELETE_DIMENSION_HOURS, parameters)
-        jdbc.update(RollupSql.insertDimensionHours(), parameters + PAGE_VIEW)
+        val parameters = bounds(from, to) + PAGE_VIEW + ALL_DIMENSIONS
+        jdbc.update(sql.deleteSessionHours, parameters)
+        jdbc.update(sql.insertSessionHours(), parameters)
+        jdbc.update(sql.deleteDimensionHours, parameters)
+        jdbc.update(sql.insertDimensionHours(), parameters)
     }
 
+    /**
+     * One local day per statement: a day is a reporting-time-zone midnight to midnight, which no
+     * store can derive from a UTC instant — SQLite has no time zone support, and truncating a
+     * PostgreSQL `timestamptz` uses the server's zone. The days are walked here instead, and each
+     * one's hour rows are folded into that day's rows.
+     */
     private fun rebuildDays(
         from: Instant,
         to: Instant,
     ) {
-        if (!from.isBefore(to)) return
+        var day = from
+        while (day.isBefore(to)) {
+            val dayEnd = TimeBuckets.nextLocalMidnight(day, zone)
+            val parameters = bounds(day, dayEnd) + PAGE_VIEW + ALL_DIMENSIONS + mapOf("day" to sql.instant(day))
 
-        val parameters = bounds(from, to) + mapOf("zone" to zone.id)
-        jdbc.update(RollupSql.DELETE_SESSION_DAYS, parameters)
-        jdbc.update(RollupSql.insertSessionDays(), parameters)
-        jdbc.update(RollupSql.DELETE_DIMENSION_DAYS, parameters)
-        jdbc.update(RollupSql.insertDimensionDays(), parameters)
+            jdbc.update(sql.deleteSessionDays, parameters)
+            jdbc.update(sql.insertSessionDays(), parameters)
+            jdbc.update(sql.deleteDimensionDays, parameters)
+            jdbc.update(sql.insertDimensionDays(), parameters)
+
+            day = dayEnd
+        }
     }
 
     // ----- state -----
 
     private fun lockCoverage(): Instant? =
         try {
-            jdbc
-                .queryForObject(RollupSql.COVERAGE_FOR_UPDATE, NO_PARAMETERS, OffsetDateTime::class.java)
-                ?.toInstant()
+            jdbc.queryForObject(sql.coverageForUpdate, NO_PARAMETERS) { rs, _ -> sql.readInstantOrNull(rs, 1) }
         } catch (_: EmptyResultDataAccessException) {
             null
         }
 
     private fun storeCoverage(instant: Instant) {
-        jdbc.update(RollupSql.STORE_COVERAGE, mapOf("coveredThrough" to instant.atOffset(ZoneOffset.UTC)))
+        jdbc.update(sql.storeCoverage, mapOf("coveredThrough" to sql.instant(instant)))
     }
 
     private fun earliestEventHour(): Instant? =
         jdbc
-            .queryForObject(RollupSql.EARLIEST_EVENT, NO_PARAMETERS, OffsetDateTime::class.java)
-            ?.toInstant()
+            .queryForObject(sql.earliestEvent, NO_PARAMETERS) { rs, _ -> sql.readInstantOrNull(rs, 1) }
             ?.let(TimeBuckets::floorToHour)
 
     private fun bounds(
@@ -158,22 +164,16 @@ class StatsRollupRefresher(
         to: Instant,
     ): Map<String, Any> =
         mapOf(
-            "from" to from.atOffset(ZoneOffset.UTC),
-            "to" to to.atOffset(ZoneOffset.UTC),
+            "from" to sql.instant(from),
+            "to" to sql.instant(to),
         )
-
-    /** Local midnight that starts the day after [instant], skipping DST transitions safely. */
-    private fun nextLocalMidnight(instant: Instant): Instant =
-        instant
-            .atZone(zone)
-            .toLocalDate()
-            .plusDays(1)
-            .atStartOfDay(zone)
-            .toInstant()
 
     private companion object {
         val NO_PARAMETERS: Map<String, Any> = emptyMap()
 
         val PAGE_VIEW = mapOf("pageView" to EventNames.PAGE_VIEW)
+
+        /** The dimension rows are read for every dimension at once; the SQLite form asks for it. */
+        val ALL_DIMENSIONS = mapOf("dimension" to null)
     }
 }

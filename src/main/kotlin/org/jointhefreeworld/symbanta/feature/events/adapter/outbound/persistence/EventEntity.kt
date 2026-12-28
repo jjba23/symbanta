@@ -22,7 +22,8 @@ import java.util.UUID
 /**
  * Row of the `events` table.
  *
- * [props] and [headers] are PostgreSQL `jsonb` columns mapped as maps.
+ * [props] and [headers] are mapped as maps and stored as the store's json type — PostgreSQL's
+ * `jsonb`, SQLite's text — whichever schema the migration of that store created.
  *
  * Events are append-only, so the entity is [Persistable] and always reports itself as new:
  * `saveAll` then emits plain INSERTs (batched by Hibernate) instead of one merge per row, which
@@ -53,12 +54,12 @@ class EventEntity(
     @Column(name = "user_agent")
     var userAgent: String? = null,
     @JdbcTypeCode(SqlTypes.JSON)
-    @Column(name = "props", columnDefinition = "jsonb")
+    @Column(name = "props")
     var props: Map<String, Any?> = emptyMap(),
     @Column(name = "country")
     var country: String? = null,
     @JdbcTypeCode(SqlTypes.JSON)
-    @Column(name = "headers", columnDefinition = "jsonb")
+    @Column(name = "headers")
     var headers: Map<String, String> = emptyMap(),
     @Column(name = "created_at", nullable = false)
     var createdAt: Instant = Instant.EPOCH,

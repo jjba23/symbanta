@@ -11,6 +11,7 @@ import io.github.oshai.kotlinlogging.withLoggingContext
 import org.jointhefreeworld.symbanta.feature.events.adapter.outbound.persistence.EventJpaRepository
 import org.jointhefreeworld.symbanta.feature.events.domain.EventNames
 import org.jointhefreeworld.symbanta.feature.properties.port.outbound.PropertyRepositoryPort
+import org.jointhefreeworld.symbanta.feature.statistics.adapter.outbound.sql.EventAnalyticsQueries
 import org.jointhefreeworld.symbanta.feature.statistics.domain.CountryStat
 import org.jointhefreeworld.symbanta.feature.statistics.domain.EventStat
 import org.jointhefreeworld.symbanta.feature.statistics.domain.RouteStat
@@ -27,19 +28,21 @@ import org.springframework.transaction.annotation.Transactional
 import java.math.BigDecimal
 
 /**
- * Analytics read port implemented on top of Spring Data JPA.
+ * Analytics read port implemented on top of the event log.
  *
- * Property lookup goes through the properties port (the published contract of that feature), and
- * every aggregate is a JPQL query on [EventJpaRepository]; the domain's event window is resolved
- * once per call and an unknown domain yields zeroes/empty lists, exactly like the previous SQL.
+ * Property lookup goes through the properties port (the published contract of that feature), the
+ * plain aggregates are JPQL queries on [EventJpaRepository], and the three that JPQL cannot spell
+ * (session summary, time series, routes) go through [EventAnalyticsQueries], which picks the
+ * statement for the store. The domain's event window is resolved once per call and an unknown
+ * domain yields zeroes/empty lists.
  *
- * Time-series buckets are generated in the reporting time zone and merged with the grouped rows so
- * the result is zero-filled even for windows without traffic, and every bucket timestamp is the
- * local start of that hour/day (the same key the SQL truncation produces).
+ * Time-series buckets are generated in the reporting time zone, handed to the query as ranges, and
+ * merged with the grouped rows so the result is zero-filled even for windows without traffic.
  */
 open class JpaAnalyticsQueryAdapter(
     private val properties: PropertyRepositoryPort,
     private val events: EventJpaRepository,
+    private val queries: EventAnalyticsQueries,
 ) : AnalyticsQueryPort {
     private val logger = KotlinLogging.logger {}
 
@@ -57,10 +60,10 @@ open class JpaAnalyticsQueryAdapter(
 
             val property = properties.byDomain(domain) ?: return@withLoggingContext EMPTY_SUMMARY
             // Counts and session behaviour come from one pass; see the query's own comment.
-            val counts = events.sessionSummary(property.id.value, range.from, range.to, EventNames.PAGE_VIEW)
+            val counts = queries.sessionSummary(property.id.value, range.from, range.to, EventNames.PAGE_VIEW)
 
             StatsSummary(
-                pageViews = counts.pageViews ?: 0,
+                pageViews = counts.pageViews,
                 visitors = counts.visitors,
                 bounceRate = counts.bounceRate,
                 averageDurationMillis = BigDecimal.valueOf(counts.avgDurationMs),
@@ -83,13 +86,11 @@ open class JpaAnalyticsQueryAdapter(
             if (property == null) {
                 emptyMap()
             } else {
-                events
+                queries
                     .timeSeries(
                         property.id.value,
-                        window.from,
-                        window.to,
-                        granularity.unit,
-                        ReportingPeriodResolver.TIMEZONE,
+                        window,
+                        TimeBuckets.ranges(window, ReportingPeriodResolver.ZONE_ID, granularity),
                         EventNames.PAGE_VIEW,
                     ).associate { it.bucket to it }
             }
@@ -141,9 +142,9 @@ open class JpaAnalyticsQueryAdapter(
 
         val property = properties.byDomain(domain) ?: return emptyList()
 
-        return events
+        return queries
             .routes(property.id.value, domain, range.from, range.to, EventNames.PAGE_VIEW)
-            .map { RouteStat(route = it.route ?: "???", pageViews = it.pageViews ?: 0, visitors = it.visitors) }
+            .map { RouteStat(route = it.route ?: "???", pageViews = it.pageViews, visitors = it.visitors) }
     }
 
     @Transactional(readOnly = true)

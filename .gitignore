@@ -240,3 +240,8 @@ tags
 
 # Local development environment
 .direnv
+
+# The SQLite database a local run creates in the working directory.
+symbanta.db
+symbanta.db-wal
+symbanta.db-shm
