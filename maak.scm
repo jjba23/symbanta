@@ -91,7 +91,8 @@
 ;; `.github/workflows/container.yml' on a `v*' tag.  A server pulls
 ;; `ghcr.io/jjba23/symbanta:latest' (heks-vps's `pull-app-images' job) and runs
 ;; it with the host's network namespace, so `localhost:5432' is the host's
-;; PostgreSQL; the datasource comes from the environment Spring Boot names.
+;; PostgreSQL; the datasource comes from the environment Spring Boot names,
+;; and without one the application keeps its state in a SQLite file.
 
 (define container-image-name
   "localhost/symbanta")

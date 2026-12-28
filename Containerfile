@@ -15,15 +15,16 @@
 #
 # What the application needs from a deployment it reads from the environment,
 # the standard Spring names: `SPRING_DATASOURCE_URL', `SPRING_DATASOURCE_USERNAME',
-# `SPRING_DATASOURCE_PASSWORD', `SERVER_PORT'.  There is no volume to mount:
-# every byte of state is in PostgreSQL - Flyway migrates the schema on boot -
-# and the log is the console, which is the container's log.
+# `SPRING_DATASOURCE_PASSWORD', `SERVER_PORT'.  The default datasource in
+# `application.yaml' is a SQLite file, `symbanta.db' in the working directory,
+# so mounting a volume at `/app/data' (or at `/app') keeps every byte of state
+# across restarts; `SPRING_DATASOURCE_URL' pointing at a PostgreSQL server is
+# the other deployment the same jar serves.  Flyway migrates the schema on boot
+# either way, and the log is the console, which is the container's log.
 #
-# The default datasource in `application.yaml' is `jdbc:postgresql://localhost:5432/app_db'
-# as user `postgres'.  On a host that runs the container with the host's
-# network namespace (`--network=host', which is what heks-vps does, so the
-# server listens on the loopback port nginx proxies to) that is the host's
-# PostgreSQL.
+# A host that runs the container with the host's network namespace
+# (`--network=host', which is what heks-vps does, so the server listens on the
+# loopback port nginx proxies to) reaches a PostgreSQL there as `localhost:5432'.
 
 FROM docker.io/library/maven:3.9-eclipse-temurin-25-alpine AS builder
 

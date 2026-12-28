@@ -13,9 +13,11 @@
 # What a deployment configures is the environment Spring Boot already reads:
 #
 #   SERVER_PORT                    the port the server binds (default 8080)
-#   SPRING_DATASOURCE_URL          jdbc:postgresql://localhost:5432/app_db
-#   SPRING_DATASOURCE_USERNAME     postgres
-#   SPRING_DATASOURCE_PASSWORD     postgres_password
+#   SPRING_DATASOURCE_URL          the SQLite file it defaults to
+#                                  (`jdbc:sqlite:symbanta.db?...'), or
+#                                  `jdbc:postgresql://localhost:5432/app_db'
+#   SPRING_DATASOURCE_USERNAME     postgres (PostgreSQL only)
+#   SPRING_DATASOURCE_PASSWORD     postgres_password (PostgreSQL only)
 #   SPRING_PROFILES_ACTIVE         `docker' reads application-docker.yaml, whose
 #                                  datasource points at the host `database'
 #   JAVA_OPTS                      anything the JVM wants (`-Xmx512m' ...)

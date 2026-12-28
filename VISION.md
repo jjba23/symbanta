@@ -2,7 +2,7 @@
 
 Symbanta is a web analytics core for people who want to know what happened on their site
 without building a profile of who was there. It ingests events from a small browser snippet,
-writes them to PostgreSQL as an append-only log, derives session-keyed rollups from that log,
+writes them to SQLite or PostgreSQL as an append-only log, derives session-keyed rollups from that log,
 and answers a fixed set of statistical questions over the result. This document describes
 where that core is heading: which properties of the current design are worth defending, which
 gaps are already visible in the code, and what a few years of honest work would make true.
@@ -13,8 +13,8 @@ The application is Kotlin on Spring Boot, organised as a hexagonal (ports and ad
 codebase: every feature owns its domain, inbound ports, outbound ports, service and adapters,
 and `config/WiringConfig` is the only place where a port is bound to an implementation. The
 domain and service layers import no framework. An OpenAPI 3.0 document drives the generated
-DTOs and controller signatures, Flyway owns the schema, and Testcontainers backs the
-persistence specs.
+DTOs and controller signatures, Flyway owns the schema, and the persistence specs run against
+SQLite by default and PostgreSQL through Testcontainers on demand.
 
 Six things exist and work:
 
@@ -23,7 +23,7 @@ Six things exist and work:
   coroutines queue with a fixed worker pool coalesces whatever is queued into one batched
   JDBC write per flush. When the burst exceeds the queue it drops, counts the drop, and warns
   behind a rate limit instead of exhausting the pool or the heap.
-- **Storage.** One `events` table with a `jsonb` properties column, an allow-listed subset of
+- **Storage.** One `events` table with a json properties column, an allow-listed subset of
   request headers, the referrer, and a coarse country resolved from CDN headers. The raw IP is
   used for that lookup and never stored.
 - **Reads.** Seven statistics views — summary, time series, routes, screen sizes, user agents,
@@ -110,7 +110,7 @@ reserved for `ROLE_ADMIN` by `SecurityConfig` with nothing behind it. Bots are r
   `allowedOriginPatterns = ["*"]`, so any page can write to any registered property. The hard
   part is a per-property write key or origin allow-list that does not become a third-party cookie
   in disguise.
-- **Event-type schemas.** Registration is idempotent and `props` is free-form `jsonb`. The hard
+- **Event-type schemas.** Registration is idempotent and `props` is free-form json. The hard
   part is validating a custom payload at the edge when the request path is budgeted at roughly
   750 ns per event.
 - **The `/admin/**` surface.** The security configuration already demands `ROLE_ADMIN` for it.
@@ -158,7 +158,7 @@ reserved for `ROLE_ADMIN` by `SecurityConfig` with nothing behind it. Bots are r
 | GoatCounter | Go, single binary, SQLite, text-first reports, minimal instrumentation | GoatCounter is easier to host and more honest about being a counter. Symbanta takes custom events, console capture and high-volume ingestion seriously. |
 | Fathom Analytics | Hosted, closed-source analytics service with a strong privacy story | Symbanta is entirely self-hostable and MIT licensed; nothing in the data path leaves the operator's machine. |
 | PostHog | Product analytics: events, funnels, session replay, feature flags, experiments | PostHog measures users. Symbanta measures occurrences, and its schema cannot hold a durable identity to replay. |
-| Counterscale | TypeScript analytics on Cloudflare Workers and Analytics Engine | Counterscale exploits an edge runtime's storage. Symbanta runs on an ordinary PostgreSQL box and treats the write path's failure modes explicitly. |
+| Counterscale | TypeScript analytics on Cloudflare Workers and Analytics Engine | Counterscale exploits an edge runtime's storage. Symbanta runs on an ordinary SQLite file or PostgreSQL box and treats the write path's failure modes explicitly. |
 
 What the others do that symbanta could still add: campaign and referrer breakdowns with a settled
 UTM story, goal and funnel definitions, public read-only share links, email digests, team accounts
@@ -172,8 +172,8 @@ differential spec over randomised sessions, tabs spanning local midnight and win
 mid-hour. Windows that do not start on the hour are exact, because `RollupWindow` reads four
 contiguous slices instead of trusting one aggregate. The write path accounts for every event it
 refuses. Console capture turns an instrumented application's own logging into a diagnostics
-channel inside the same system that counts its page views. And replacing PostgreSQL or the
-in-process queue is a change confined to `WiringConfig`.
+channel inside the same system that counts its page views. And choosing SQLite or PostgreSQL is one
+datasource URL, because the statements that differ live in one implementation per store.
 
 ## In the long run
 

@@ -41,7 +41,7 @@ Everything is grouped by feature, and inside a feature by the hexagonal role:
   aggregating the event log directly — plus the background refresher that maintains them.
 - ~properties~, ~eventtypes~, ~auth~, ~console~, ~telemetry~: one feature per domain concern, each with its own ports, services and adapters.
 - ~shared~: the kernel every feature may depend on — =PropertyId=, =EventId=, =DateRange=, =TimePeriod=, the reporting period resolver, the exceptions and the clock port.
-- Composition root: ~config/WiringConfig~ is the only place where ports are bound to implementations. Replacing PostgreSQL, or the in-process queue for a broker, is a change confined to that file.
+- Composition root: ~config/WiringConfig~ is the only place where ports are bound to implementations. Which store to run on is a datasource URL there; replacing the in-process queue for a broker is a change confined to that file.
 
 Dependencies only ever point inwards: =domain= has no framework imports, =service= only knows its feature's ports, and adapters implement ports. A feature never reaches into another feature's adapter or service.
 
@@ -51,7 +51,7 @@ The server backend is implemented using modern infrastructure designed for high 
 
 - Asynchronous Event Queue: Fire-and-forget ingestion over a bounded Kotlin Coroutines queue (a fixed worker pool on =Dispatchers.IO=). The API always answers =202 Accepted= immediately while database writes happen off the HTTP thread pool. Workers coalesce whatever is queued into one batched write (Hibernate JDBC batching) per flush, so throughput is bound by batches rather than events. When the burst exceeds the queue capacity the excess is dropped with a rate-limited warning (and a counter) instead of exhausting the JDBC pool or the heap.
 
-- Storage Layer: PostgreSQL accessed through Spring Data JPA (Hibernate), with native =jsonb= document support for extensible payload properties, managed strictly via Flyway schema migrations. Entities map the tables and Spring Data repositories provide the CRUD. Dashboard reads are native SQL: window functions (`LAG`) over the event log, and the rollup pipeline (~StatsRollupRefresher~, ~RollupAnalyticsQueryAdapter~) over =JdbcTemplate=, so its bucket boundaries and session stitching stay explicit.
+- Storage Layer: SQLite by default and PostgreSQL when the datasource points at a server, the same jar serving either. Entities map the tables through Spring Data JPA (Hibernate) and Flyway migrates them, one set of migrations per store under =src/main/resources/db/migration/{sqlite,postgresql}=. SQLite keeps identifiers as text and instants as microseconds since the epoch (=SymbantaSqliteDialect= binds both), and its file is the whole deployment: no server to run. Dashboard reads are SQL: window functions (`LAG`) over the event log, and the rollup pipeline (~StatsRollupRefresher~, ~RollupAnalyticsQueryAdapter~) over =JdbcTemplate=, so its bucket boundaries and session stitching stay explicit. The statements that differ between the two stores live in one implementation of ~AnalyticsSql~ each; the reporting time zone's bucket arithmetic is done in Kotlin, so neither store needs a calendar.
 
 - REST API Runtime Environment is Java 25 & Kotlin 2.4 built upon Spring Boot 4.1.
 
@@ -306,16 +306,29 @@ clean:
 
 --------
 
-Ensure your PostgreSQL instance is running and accessible via your Spring datasource environment variables !
+Nothing has to be started: the default datasource is a SQLite file, `symbanta.db` in the working
+directory (`spring.datasource.url` in `application.yaml`). A PostgreSQL server is still supported —
+point the datasource at it and the migrations, the dialect and the analytics SQL follow:
 
-Database migrations for properties, events, event_types, app_users and the analytics rollup tables execute automatically on application boot via Flyway !
+#+begin_src shell
+SPRING_DATASOURCE_URL=jdbc:postgresql://localhost:5432/app_db \
+SPRING_DATASOURCE_USERNAME=postgres \
+SPRING_DATASOURCE_PASSWORD=postgres_password \
+just run
+#+end_src
 
-The persistence specs use Testcontainers. If Docker is not available but Podman is, point
-Testcontainers at the Podman socket:
+Database migrations for properties, events, event_types, app_users and the analytics rollup tables
+execute automatically on application boot via Flyway, from `db/migration/sqlite` or
+`db/migration/postgresql` depending on the connection.
+
+The persistence specs run against a SQLite file, so `just test` needs no container runtime. Set
+`SYMBANTA_TEST_DATABASE=postgres` to run the same suite against PostgreSQL through Testcontainers;
+if Docker is not available but Podman is, point Testcontainers at the Podman socket:
 
 #+begin_src shell
 podman system service --timeout=0 &
-DOCKER_HOST=unix:///run/user/$UID/podman/podman.sock TESTCONTAINERS_RYUK_DISABLED=true just test
+DOCKER_HOST=unix:///run/user/$UID/podman/podman.sock TESTCONTAINERS_RYUK_DISABLED=true \
+  SYMBANTA_TEST_DATABASE=postgres just test
 #+end_src
 
 ------
@@ -482,21 +495,31 @@ GitHub Packages by `.github/workflows/container.yml` on a `v*` tag as
 #+begin_src shell
 podman build -t localhost/symbanta:latest .
 podman run --rm --network=host \
-  -e SPRING_DATASOURCE_URL=jdbc:postgresql://127.0.0.1:5432/app_db \
+  -v symbanta-data:/app/data \
+  -e SPRING_DATASOURCE_URL='jdbc:sqlite:/app/data/symbanta.db?journal_mode=WAL&busy_timeout=10000&foreign_keys=true' \
   localhost/symbanta:latest
 # =http://127.0.0.1:8080/actuator/health= answers when the context is up.
 #+end_src
 
-There is no volume to mount: every byte of state is in PostgreSQL - Flyway runs
-the migrations in `src/main/resources/db/migration` when the context starts -
-and the log is the console, which is the container's log.
+Every byte of state is the SQLite file the datasource points at, so mount a volume for it; a
+PostgreSQL deployment stays one environment variable away:
+
+#+begin_src shell
+podman run --rm --network=host \
+  -e SPRING_DATASOURCE_URL=jdbc:postgresql://127.0.0.1:5432/app_db \
+  localhost/symbanta:latest
+#+end_src
+
+Flyway runs the migrations of whichever store the context connects to from
+`src/main/resources/db/migration` when it starts, and the log is the console,
+which is the container's log.
 
 What a deployment configures is the environment Spring Boot already reads:
 `SERVER_PORT` (default 8080), `SPRING_DATASOURCE_URL`,
 `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD` (the image's
-defaults are `jdbc:postgresql://localhost:5432/app_db` as `postgres` with
-`postgres_password`), and `JAVA_OPTS`.  With `--network=host`, `localhost` is
-the host's and the default points at the host's PostgreSQL.
+defaults are a SQLite file, `symbanta.db` in the working directory, with no
+credentials), and `JAVA_OPTS`.  With `--network=host`, `localhost` is the
+host's.
 
 `application.user-seeder.users` is empty, so no administrator exists until one
 is named there or created through the API; the image does not seed one.
@@ -505,9 +528,11 @@ is named there or created through the API; the image does not seed one.
 
 * Setting up the database
 
-On new deployments, set the password for the postgres user and create the application database.
+A SQLite deployment is ready when the file can be created: nothing to install, nothing to create by
+hand, and the migrations run on boot.
 
-The schema migrations are automatically handled by the application.
+For PostgreSQL, set the password for the postgres user and create the application database; the
+schema migrations are handled by the application either way.
 
 #+begin_src shell
 sudo -u postgres psql -c "ALTER USER postgres WITH PASSWORD 'postgres_password';"
